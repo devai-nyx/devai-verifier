@@ -1,16 +1,19 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
+  chmodSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
+  symlinkSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import { sha256Hex } from '../src/canonical.js';
 import { buildExpectedTaskPolicy, selectorMatches } from '../src/policy-builder.js';
@@ -21,6 +24,7 @@ const ENVIRONMENT = { CI: 'false', IGNORED_SECRET: 'not-bound' };
 const PORTABLE_ENVIRONMENT = Object.fromEntries(
   Object.entries(ENVIRONMENT).map(([key, value]) => [key, `sha256:${sha256Hex(value)}`]),
 );
+const GIT_DIRECTORY = dirname(execFileSync('which', ['git'], { encoding: 'utf8' }).trim());
 const temporaryDirectories = [];
 
 afterEach(() => {
@@ -169,6 +173,18 @@ function build({
 
 function keyMap(built) {
   return new Map(built.taskPolicy.requiredNodes.map((node) => [node.nodeId, node.taskKey]));
+}
+
+function executable(repo, name, content = '#!/bin/sh\nexit 0\n') {
+  const path = join(repo, name);
+  put(repo, name, content);
+  chmodSync(path, 0o755);
+  return path;
+}
+
+function executableIdentity(path) {
+  const resolved = realpathSync(path);
+  return { path: resolved, sha256: sha256Hex(readFileSync(resolved)) };
 }
 
 function expectCode(code, action) {
@@ -437,6 +453,98 @@ describe('reusable task identity', () => {
     assert.notEqual(first.taskPolicyDigest, changed.taskPolicyDigest);
   });
 
+  it('gives a protected executable identity precedence over repository and PATH discovery', () => {
+    const state = repository();
+    const candidate = commit(state.repo, 'candidate');
+    executable(state.repo, 'node_modules/.bin/node', '#!/bin/sh\nexit 17\n');
+    const protectedIdentity = { path: '/approved/bin/node', sha256: 'a'.repeat(64) };
+    const first = build({
+      repo: state.repo,
+      candidate,
+      profileId: 'rc',
+      toolchain: {
+        ...TOOLCHAIN,
+        'executable:node': JSON.stringify(protectedIdentity),
+      },
+    });
+    writeFileSync(join(state.repo, 'node_modules/.bin/node'), '#!/bin/sh\nexit 23\n');
+    chmodSync(join(state.repo, 'node_modules/.bin/node'), 0o000);
+    const second = build({
+      repo: state.repo,
+      candidate,
+      profileId: 'rc',
+      toolchain: {
+        ...TOOLCHAIN,
+        'executable:node': JSON.stringify(protectedIdentity),
+      },
+    });
+    assert.equal(second.taskPolicyDigest, first.taskPolicyDigest);
+  });
+
+  it('resolves repository executables before PATH and binds realpath plus byte SHA-256', () => {
+    const state = repository();
+    const candidate = commit(state.repo, 'candidate');
+    const repositoryTarget = executable(state.repo, 'tools/node-repository');
+    mkdirSync(join(state.repo, 'node_modules/.bin'), { recursive: true });
+    symlinkSync('../../tools/node-repository', join(state.repo, 'node_modules/.bin/node'));
+    const pathRoot = mkdtempSync(join(tmpdir(), 'devai-policy-path-'));
+    temporaryDirectories.push(pathRoot);
+    executable(pathRoot, 'node', '#!/bin/sh\nexit 19\n');
+    const previousPath = process.env.PATH;
+    process.env.PATH = `${pathRoot}${delimiter}${GIT_DIRECTORY}`;
+    try {
+      const discovered = build({ repo: state.repo, candidate, profileId: 'rc' });
+      const protectedEquivalent = build({
+        repo: state.repo,
+        candidate,
+        profileId: 'rc',
+        toolchain: {
+          ...TOOLCHAIN,
+          'executable:node': JSON.stringify(executableIdentity(repositoryTarget)),
+        },
+      });
+      assert.equal(discovered.taskPolicyDigest, protectedEquivalent.taskPolicyDigest);
+    } finally {
+      process.env.PATH = previousPath;
+    }
+  });
+
+  it('falls back to PATH and rejects missing or non-executable commands', () => {
+    const state = repository();
+    const candidate = commit(state.repo, 'candidate');
+    const pathRoot = mkdtempSync(join(tmpdir(), 'devai-policy-path-'));
+    temporaryDirectories.push(pathRoot);
+    const pathNode = executable(pathRoot, 'node');
+    const previousPath = process.env.PATH;
+    process.env.PATH = `${pathRoot}${delimiter}${GIT_DIRECTORY}`;
+    try {
+      const discovered = build({ repo: state.repo, candidate, profileId: 'rc' });
+      const protectedEquivalent = build({
+        repo: state.repo,
+        candidate,
+        profileId: 'rc',
+        toolchain: {
+          ...TOOLCHAIN,
+          'executable:node': JSON.stringify(executableIdentity(pathNode)),
+        },
+      });
+      assert.equal(discovered.taskPolicyDigest, protectedEquivalent.taskPolicyDigest);
+
+      chmodSync(pathNode, 0o644);
+      assert.throws(
+        () => build({ repo: state.repo, candidate, profileId: 'rc' }),
+        /executable.*node.*missing|node.*executable.*missing/iu,
+      );
+      unlinkSync(pathNode);
+      assert.throws(
+        () => build({ repo: state.repo, candidate, profileId: 'rc' }),
+        /executable.*node.*missing|node.*executable.*missing/iu,
+      );
+    } finally {
+      process.env.PATH = previousPath;
+    }
+  });
+
   it('rejects malformed protected executable identities', () => {
     const state = repository();
     const candidate = commit(state.repo, 'candidate');
@@ -451,6 +559,95 @@ describe('reusable task identity', () => {
         }),
       /executable:node/,
     );
+  });
+});
+
+describe('runner snapshot parity', () => {
+  function parityDescriptor() {
+    return {
+      schemaVersion: '1.0.0',
+      descriptorVersion: 'runner-parity-1',
+      repositoryId: 'fixture-repository',
+      fallbackNodeId: null,
+      dynamicFallbackSelectors: [],
+      tasks: [
+        task({
+          nodeId: 'doctor',
+          argv: ['node', 'doctor.js'],
+          inputSelectors: [
+            { kind: 'prefix', pattern: '.devai/' },
+            { kind: 'prefix', pattern: 'record/' },
+            { kind: 'prefix', pattern: 'scratch/' },
+          ],
+        }),
+        task({
+          nodeId: 'release',
+          dependencies: ['doctor'],
+          argv: ['node', 'release.js'],
+          inputSelectors: [{ kind: 'exact', pattern: 'package-lock.json' }],
+        }),
+      ],
+      profiles: [{ profileId: 'rc', mode: 'fixed', requiredNodes: ['release'] }],
+    };
+  }
+
+  it('excludes only exact runner-owned prefixes and propagates retained near misses', () => {
+    const state = repository();
+    const policy = parityDescriptor();
+    const before = keyMap(
+      build({ repo: state.repo, candidate: state.base, profileId: 'rc', policy }),
+    );
+    for (const path of [
+      '.devai/state/internal.json',
+      'record/internal.json',
+      'scratch/internal.json',
+    ]) {
+      put(state.repo, path, '{}\n');
+    }
+    const excluded = commit(state.repo, 'runner-owned paths');
+    const afterExcluded = keyMap(
+      build({ repo: state.repo, candidate: excluded, profileId: 'rc', policy }),
+    );
+    assert.deepEqual(afterExcluded, before);
+
+    for (const path of [
+      '.devai/stateful/retained.json',
+      'recording/retained.json',
+      'scratchpad/retained.json',
+    ]) {
+      put(state.repo, path, '{}\n');
+    }
+    const retained = commit(state.repo, 'near-miss paths');
+    const afterRetained = keyMap(
+      build({ repo: state.repo, candidate: retained, profileId: 'rc', policy }),
+    );
+    assert.notEqual(afterRetained.get('doctor'), before.get('doctor'));
+    assert.notEqual(afterRetained.get('release'), before.get('release'));
+  });
+
+  it('matches an end-to-end runner projection for executable and snapshot semantics', () => {
+    const state = repository();
+    const policy = parityDescriptor();
+    const withoutRunnerState = state.base;
+    put(state.repo, '.devai/state/receipt.json', '{}\n');
+    const withRunnerState = commit(state.repo, 'runner-owned state');
+    const repositoryNode = executable(state.repo, 'node_modules/.bin/node');
+    const identity = executableIdentity(repositoryNode);
+    const expected = build({
+      repo: state.repo,
+      candidate: withoutRunnerState,
+      profileId: 'rc',
+      policy,
+      toolchain: { ...TOOLCHAIN, 'executable:node': JSON.stringify(identity) },
+    });
+    const actual = build({
+      repo: state.repo,
+      candidate: withRunnerState,
+      profileId: 'rc',
+      policy,
+    });
+    assert.deepEqual(actual.taskPolicy, expected.taskPolicy);
+    assert.equal(actual.taskPolicyDigest, expected.taskPolicyDigest);
   });
 });
 
