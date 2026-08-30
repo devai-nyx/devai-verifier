@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { accessSync, constants, existsSync, readFileSync, realpathSync } from 'node:fs';
+import { delimiter, join, resolve } from 'node:path';
 import {
   VerificationError,
   assertExactKeys,
@@ -17,6 +18,11 @@ const ENVIRONMENT_KEY = /^[A-Z_][A-Z0-9_]*$/u;
 const ENVIRONMENT_IDENTITY = /^sha256:[0-9a-f]{64}$/u;
 const EXECUTABLE_DIGEST = /^[0-9a-f]{64}$/u;
 const BARE_EXECUTABLE = /^[A-Za-z0-9._-]+$/u;
+const HARNESS_MUTATED_PREFIXES = ['.devai/state/', 'record/', 'scratch/'];
+
+function isHarnessMutatedPath(path) {
+  return HARNESS_MUTATED_PREFIXES.some((prefix) => path.startsWith(prefix));
+}
 
 function git(repo, args, { encoding = 'utf8', input } = {}) {
   const result = spawnSync('git', ['-C', repo, ...args], {
@@ -163,6 +169,30 @@ function protectedExecutableIdentity(toolchain, executable) {
     );
   }
   return identity;
+}
+
+function resolveTaskExecutable(repo, executable, pathValue = process.env.PATH) {
+  const candidates = [
+    join(resolve(repo), 'node_modules', '.bin', executable),
+    ...(pathValue ?? '')
+      .split(delimiter)
+      .filter(Boolean)
+      .map((entry) => join(entry, executable)),
+  ];
+  for (const candidate of candidates) {
+    if (!existsSync(candidate)) continue;
+    try {
+      const path = realpathSync(candidate);
+      accessSync(path, constants.X_OK);
+      return { path, sha256: sha256Hex(readFileSync(path)) };
+    } catch {
+      // Continue when an unreadable or broken PATH entry precedes a usable executable.
+    }
+  }
+  throw new VerificationError(
+    'EXECUTABLE_MISSING',
+    `task executable ${executable} is missing or not executable`,
+  );
 }
 
 function validateDescriptor(descriptor) {
@@ -478,10 +508,14 @@ export function buildExpectedTaskPolicy({
     if (ancestor.status !== 0) {
       throw new VerificationError('BASE_NOT_ANCESTOR', 'base commit is not an ancestor of candidate');
     }
-    changes = changedPaths(repo, baseCommit, candidateCommit);
+    changes = changedPaths(repo, baseCommit, candidateCommit).filter(
+      (path) => !isHarnessMutatedPath(path),
+    );
   }
   const selected = selectedNodeIds(descriptor, profile, changes);
-  const entries = snapshot(repo, candidateCommit);
+  const entries = snapshot(repo, candidateCommit).filter(
+    (entry) => !isHarnessMutatedPath(entry.path),
+  );
   const descriptorDigest = sha256Hex(descriptor);
   const blobDigests = objectContentDigests(
     repo,
@@ -531,7 +565,9 @@ export function buildExpectedTaskPolicy({
       nodeId,
       taskKey: taskKeys.get(nodeId),
     }));
-    const executable = protectedExecutableIdentity(toolchain, task.argv[0]);
+    const executable =
+      protectedExecutableIdentity(toolchain, task.argv[0]) ??
+      resolveTaskExecutable(repo, task.argv[0]);
     taskKeys.set(
       task.nodeId,
       sha256Hex({
@@ -540,7 +576,7 @@ export function buildExpectedTaskPolicy({
         descriptorVersion: descriptor.descriptorVersion,
         nodeId: task.nodeId,
         argv: task.argv,
-        ...(executable === undefined ? {} : { executable }),
+        executable,
         cwd: task.cwd,
         runner: task.runner,
         toolchain: selectedToolchain,
